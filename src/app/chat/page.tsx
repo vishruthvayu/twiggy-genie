@@ -7,6 +7,20 @@ type Msg = { role: "user" | "assistant"; content: string; tools?: ToolEvent[] };
 type Profile = { id: string; name: string; city: string; address: string; diet: string; allergens: string[]; budget: number };
 type OrderInfo = { order_id: string; status: string; total: number; eta_min: number; restaurant?: { name: string } | null; items: { name: string; quantity: number }[] };
 
+function istHour(): number {
+  // Deterministic IST hour regardless of browser timezone.
+  const now = new Date();
+  return (now.getUTCHours() + 5 + Math.floor((now.getUTCMinutes() + 30) / 60)) % 24;
+}
+
+function timeOfDayChips(): string[] {
+  const h = istHour();
+  if (h >= 5 && h < 11) return ["Idli sambar breakfast under ₹250", "Light veg breakfast without dairy", "A dessert under ₹150"];
+  if (h >= 11 && h < 16) return ["Get me a light jain lunch", "Veg thali lunch under ₹350", "Chicken biryani for lunch"];
+  if (h >= 16 && h < 20) return ["Evening snacks under ₹200, no peanuts", "A dessert under ₹150", "Chai-time street food"];
+  return ["Order something spicy under ₹300 that arrives in 30 minutes, no peanuts", "A vegetarian dinner without dairy under ₹350", "Chicken biryani for two"];
+}
+
 const SUGGESTIONS = [
   "Order something spicy under ₹300 that arrives in 30 minutes, no peanuts",
   "A vegetarian dinner without dairy under ₹350",
@@ -230,7 +244,8 @@ export default function ChatPage() {
 
   if (!profile) return <main style={{ padding: 40 }}>Loading...</main>;
 
-  const chips = hinglish ? HINGLISH_SUGGESTIONS : SUGGESTIONS;
+  const baseChips = hinglish ? HINGLISH_SUGGESTIONS : SUGGESTIONS;
+  const chips = [...new Set([...timeOfDayChips(), ...baseChips])].slice(0, 7);
   const inputStyle = { padding: 8, borderRadius: 6, border: "1px solid #ccc", width: "100%" };
 
   return (
@@ -254,7 +269,7 @@ export default function ChatPage() {
               <p style={{ color: "#555" }}>Hi {profile.name.split(" ")[0]}! What would you like to eat today?</p>
               {usual && (
                 <button
-                  onClick={() => send(`Your usual from ${usual.restaurant?.name ?? "last time"}?`)}
+                  onClick={() => send(`Order my usual from ${usual.restaurant?.name ?? "last time"}`)}
                   style={{ marginBottom: 12, padding: "10px 14px", borderRadius: 10, border: "1px solid #e23744", background: "#fff5f5", color: "#b81d2a", fontWeight: 600 }}
                 >
                   Your usual from {usual.restaurant?.name}? ({usual.items.map((i) => `${i.name} ×${i.quantity}`).join(", ")})
