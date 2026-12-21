@@ -1,0 +1,388 @@
+"use client";
+import { useEffect, useRef, useState } from "react";
+import { useRouter } from "next/navigation";
+
+type ToolEvent = { tool: string; args?: unknown; result?: unknown; ok?: boolean; ms?: number };
+type Msg = { role: "user" | "assistant"; content: string; tools?: ToolEvent[] };
+type Profile = { id: string; name: string; city: string; address: string; diet: string; allergens: string[]; budget: number };
+type OrderInfo = { order_id: string; status: string; total: number; eta_min: number; restaurant?: { name: string } | null; items: { name: string; quantity: number }[] };
+
+const SUGGESTIONS = [
+  "Order something spicy under ₹300 that arrives in 30 minutes, no peanuts",
+  "A vegetarian dinner without dairy under ₹350",
+  "Jain food, gluten free",
+  "A dessert under ₹150",
+  "Chicken biryani for two",
+  "Chinese food, I am allergic to soy",
+];
+
+const HINGLISH_SUGGESTIONS = [
+  "Kuch spicy khana hai under ₹300, no peanuts",
+  "Jain lunch bhej do",
+  "Chicken biryani for two",
+  "Dessert under ₹150",
+];
+
+export default function ChatPage() {
+  const router = useRouter();
+  const [profile, setProfile] = useState<Profile | null>(null);
+  const [messages, setMessages] = useState<Msg[]>([]);
+  const [input, setInput] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [cart, setCart] = useState<any>(null);
+  const [order, setOrder] = useState<OrderInfo | null>(null);
+  const [tracking, setTracking] = useState<string>("");
+  const [usual, setUsual] = useState<OrderInfo | null>(null);
+  const [hinglish, setHinglish] = useState(false);
+  const [showProfile, setShowProfile] = useState(false);
+  const [profileForm, setProfileForm] = useState<any>({});
+  const [error, setError] = useState("");
+  const bottomRef = useRef<HTMLDivElement>(null);
+
+  async function refreshCart() {
+    const res = await fetch("/api/cart");
+    if (res.ok) setCart(await res.json());
+  }
+
+  useEffect(() => {
+    (async () => {
+      const res = await fetch("/api/me");
+      if (!res.ok) {
+        router.push("/login");
+        return;
+      }
+      const data = await res.json();
+      setProfile(data.user);
+      setProfileForm({ ...data.user, allergens: (data.user.allergens ?? []).join(", ") });
+      await refreshCart();
+      const ordersRes = await fetch("/api/orders");
+      if (ordersRes.ok) {
+        const od = await ordersRes.json();
+        if (od.orders?.length) setUsual(od.orders[0]);
+      }
+    })();
+  }, [router]);
+
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [messages, busy]);
+
+  useEffect(() => {
+    if (!order?.order_id) return;
+    let es: EventSource | null = null;
+    let stopped = false;
+    // G3: subscribe to live order status via SSE (DB-derived).
+    const start = () => {
+      es = new EventSource(`/api/orders/${order.order_id}/stream`);
+      es.addEventListener("status", (ev) => {
+        try {
+          const data = JSON.parse((ev as MessageEvent).data);
+          setOrder((prev) => (prev ? { ...prev, status: data.status } : prev));
+          if (data.status === "DELIVERED" || data.status === "CANCELLED") {
+            es?.close();
+          }
+        } catch {}
+      });
+      es.onerror = () => {
+        es?.close();
+      };
+    };
+    start();
+    return () => {
+      stopped = true;
+      es?.close();
+      void stopped;
+    };
+  }, [order?.order_id]);
+
+  async function send(text?: string) {
+    const content = (text ?? input).trim();
+    if (!content || busy) return;
+    setInput("");
+    setError("");
+    const nextMessages: Msg[] = [...messages, { role: "user", content }];
+    setMessages([...nextMessages, { role: "assistant", content: "" }]);
+    setBusy(true);
+
+    try {
+      const res = await fetch("/api/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          messages: nextMessages.map((m) => ({ role: m.role, content: m.content })),
+          hinglish,
+        }),
+      });
+      if (!res.ok || !res.body) {
+        const data = await res.json().catch(() => ({}));
+        throw new Error(data?.error?.message ?? "Chat request failed");
+      }
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      let assistantText = "";
+      const toolEvents: ToolEvent[] = [];
+
+      const handleEvent = (block: string) => {
+        const lines = block.split("\n");
+        let event = "message";
+        let data = "";
+        for (const line of lines) {
+          if (line.startsWith("event:")) event = line.slice(6).trim();
+          else if (line.startsWith("data:")) data += line.slice(5).trim();
+        }
+        if (!data) return;
+        let payload: any;
+        try {
+          payload = JSON.parse(data);
+        } catch {
+          return;
+        }
+        if (event === "text") {
+          assistantText += payload.delta ?? "";
+          setMessages((prev) => {
+            const copy = [...prev];
+            copy[copy.length - 1] = { ...copy[copy.length - 1], content: assistantText, tools: [...toolEvents] };
+            return copy;
+          });
+        } else if (event === "tool_call") {
+          toolEvents.push({ tool: payload.tool, args: payload.args });
+          setMessages((prev) => {
+            const copy = [...prev];
+            copy[copy.length - 1] = { ...copy[copy.length - 1], content: assistantText, tools: [...toolEvents] };
+            return copy;
+          });
+        } else if (event === "tool_result") {
+          const idx = toolEvents.findIndex((t) => t.tool === payload.tool && t.result === undefined);
+          if (idx >= 0) toolEvents[idx] = { ...toolEvents[idx], result: payload.result, ok: payload.ok };
+          setMessages((prev) => {
+            const copy = [...prev];
+            copy[copy.length - 1] = { ...copy[copy.length - 1], content: assistantText, tools: [...toolEvents] };
+            return copy;
+          });
+          if (["add_to_cart", "view_cart", "preview_order"].includes(payload.tool)) refreshCart();
+          if (payload.tool === "place_order" && payload.ok && payload.result?.order_id) {
+            setOrder(payload.result);
+            setTracking(payload.result.order_id);
+          }
+          if (payload.tool === "track_order" && payload.ok && payload.result?.order_id) {
+            setOrder(payload.result);
+            setTracking(payload.result.order_id);
+          }
+          if (payload.tool === "cancel_order" && payload.ok) {
+            setOrder((prev) => (prev ? { ...prev, status: "CANCELLED" } : prev));
+          }
+        } else if (event === "error") {
+          setError(payload.message ?? "Something went wrong");
+        }
+      };
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let idx: number;
+        while ((idx = buffer.indexOf("\n\n")) >= 0) {
+          const block = buffer.slice(0, idx);
+          buffer = buffer.slice(idx + 2);
+          handleEvent(block);
+        }
+      }
+      if (buffer.trim()) handleEvent(buffer);
+      await refreshCart();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Chat failed");
+      setMessages((prev) => {
+        const copy = [...prev];
+        if (copy.length && copy[copy.length - 1].role === "assistant" && !copy[copy.length - 1].content) copy.pop();
+        return copy;
+      });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function saveProfile(e: React.FormEvent) {
+    e.preventDefault();
+    const res = await fetch("/api/me", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: profileForm.name,
+        city: profileForm.city,
+        address: profileForm.address,
+        diet: profileForm.diet,
+        budget: Number(profileForm.budget),
+        allergens: String(profileForm.allergens ?? "").split(",").map((s: string) => s.trim()).filter(Boolean),
+      }),
+    });
+    if (res.ok) {
+      const data = await res.json();
+      setProfile(data.user);
+      setShowProfile(false);
+    }
+  }
+
+  async function logout() {
+    await fetch("/api/auth/logout", { method: "POST" });
+    router.push("/login");
+  }
+
+  if (!profile) return <main style={{ padding: 40 }}>Loading...</main>;
+
+  const chips = hinglish ? HINGLISH_SUGGESTIONS : SUGGESTIONS;
+  const inputStyle = { padding: 8, borderRadius: 6, border: "1px solid #ccc", width: "100%" };
+
+  return (
+    <main style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) 340px", height: "100vh", maxWidth: 1280, margin: "0 auto" }}>
+      {/* Chat column */}
+      <section style={{ display: "flex", flexDirection: "column", minHeight: 0, borderRight: "1px solid #e5e2dd" }}>
+        <header style={{ display: "flex", alignItems: "center", gap: 10, padding: "12px 16px", background: "#fff", borderBottom: "1px solid #e5e2dd" }}>
+          <strong style={{ fontSize: 18 }}>Twiggy Genie</strong>
+          <span style={{ fontSize: 12, color: "#777" }}>{profile.city} · {profile.diet}{profile.allergens.length ? ` · no ${profile.allergens.join(", ")}` : ""} · budget ₹{profile.budget}</span>
+          <span style={{ flex: 1 }} />
+          <button onClick={() => setHinglish((h) => !h)} style={{ padding: "6px 10px", borderRadius: 999, border: "1px solid #ddd", background: hinglish ? "#ffe9c7" : "#fff", fontSize: 13 }}>
+            Hinglish {hinglish ? "ON" : "OFF"}
+          </button>
+          <button onClick={() => setShowProfile(true)} style={{ padding: "6px 10px", borderRadius: 8, border: "1px solid #ddd", background: "#fff", fontSize: 13 }}>Profile</button>
+          <button onClick={logout} style={{ padding: "6px 10px", borderRadius: 8, border: "1px solid #ddd", background: "#fff", fontSize: 13 }}>Logout</button>
+        </header>
+
+        <div style={{ flex: 1, overflowY: "auto", padding: 16, display: "flex", flexDirection: "column", gap: 12 }}>
+          {messages.length === 0 && (
+            <div style={{ marginTop: 24 }}>
+              <p style={{ color: "#555" }}>Hi {profile.name.split(" ")[0]}! What would you like to eat today?</p>
+              {usual && (
+                <button
+                  onClick={() => send(`Your usual from ${usual.restaurant?.name ?? "last time"}?`)}
+                  style={{ marginBottom: 12, padding: "10px 14px", borderRadius: 10, border: "1px solid #e23744", background: "#fff5f5", color: "#b81d2a", fontWeight: 600 }}
+                >
+                  Your usual from {usual.restaurant?.name}? ({usual.items.map((i) => `${i.name} ×${i.quantity}`).join(", ")})
+                </button>
+              )}
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+                {chips.map((s) => (
+                  <button key={s} onClick={() => send(s)} style={{ padding: "8px 12px", borderRadius: 999, border: "1px solid #ddd", background: "#fff", fontSize: 13 }}>
+                    {s}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+          {messages.map((m, i) => (
+            <div key={i} style={{ alignSelf: m.role === "user" ? "flex-end" : "flex-start", maxWidth: "85%" }}>
+              <div style={{ background: m.role === "user" ? "#e23744" : "#fff", color: m.role === "user" ? "#fff" : "#1b1b1b", padding: "10px 14px", borderRadius: 12, whiteSpace: "pre-wrap", boxShadow: m.role === "assistant" ? "0 1px 2px rgba(0,0,0,.06)" : "none" }}>
+                {m.content || (m.role === "assistant" && busy ? "…" : "")}
+              </div>
+              {m.tools && m.tools.length > 0 && (
+                <details style={{ marginTop: 6, fontSize: 12, color: "#555" }}>
+                  <summary style={{ cursor: "pointer" }}>Tool calls ({m.tools.length})</summary>
+                  <div style={{ display: "grid", gap: 4, marginTop: 4 }}>
+                    {m.tools.map((t, j) => (
+                      <div key={j} style={{ background: "#f0eeea", borderRadius: 8, padding: "6px 8px", fontFamily: "monospace", overflowX: "auto" }}>
+                        <strong>{t.tool}</strong> {t.ok === false ? "✗" : t.ok === true ? "✓" : "…"} {t.ms ? `${t.ms}ms` : ""}
+                        <div style={{ color: "#666" }}>{JSON.stringify(t.args)}</div>
+                      </div>
+                    ))}
+                  </div>
+                </details>
+              )}
+            </div>
+          ))}
+          {error && <div style={{ color: "#b00020", fontSize: 13 }}>{error}</div>}
+          <div ref={bottomRef} />
+        </div>
+
+        <form onSubmit={(e) => { e.preventDefault(); send(); }} style={{ display: "flex", gap: 8, padding: 12, background: "#fff", borderTop: "1px solid #e5e2dd" }}>
+          <input
+            value={input}
+            onChange={(e) => setInput(e.target.value)}
+            placeholder={hinglish ? "Kya khaana hai? Type in Hinglish..." : "Type your food request..."}
+            style={{ flex: 1, padding: "10px 12px", borderRadius: 10, border: "1px solid #ccc" }}
+            disabled={busy}
+          />
+          <button disabled={busy || !input.trim()} style={{ padding: "10px 18px", borderRadius: 10, border: 0, background: "#e23744", color: "#fff", fontWeight: 600 }}>
+            {busy ? "..." : "Send"}
+          </button>
+        </form>
+      </section>
+
+      {/* Cart / order column */}
+      <aside style={{ padding: 16, overflowY: "auto", display: "flex", flexDirection: "column", gap: 16 }}>
+        <div style={{ background: "#fff", borderRadius: 12, padding: 14 }}>
+          <h3 style={{ margin: "0 0 8px" }}>Live cart</h3>
+          {!cart?.items?.length ? (
+            <p style={{ color: "#777", fontSize: 14 }}>Cart is empty.</p>
+          ) : (
+            <>
+              <p style={{ fontSize: 13, color: "#555", margin: "0 0 8px" }}>{cart.restaurant?.name} · ETA {cart.eta_min} min</p>
+              {cart.items.map((i: any) => (
+                <div key={i.dish_id} style={{ display: "flex", justifyContent: "space-between", fontSize: 14, padding: "4px 0" }}>
+                  <span>{i.name} ×{i.quantity}</span>
+                  <span>₹{i.line_total}</span>
+                </div>
+              ))}
+              <hr style={{ border: 0, borderTop: "1px solid #eee", margin: "8px 0" }} />
+              <div style={{ display: "flex", justifyContent: "space-between", fontWeight: 700 }}>
+                <span>Total</span>
+                <span>₹{cart.total}</span>
+              </div>
+              {cart.budget_warning && <p style={{ color: "#b36b00", fontSize: 13 }}>Above your budget of ₹{cart.budget}</p>}
+              {cart.total > 2000 && <p style={{ color: "#b00020", fontSize: 13 }}>Above ₹2,000 — needs explicit high-value confirmation.</p>}
+            </>
+          )}
+        </div>
+
+        {order && (
+          <div style={{ background: "#fff", borderRadius: 12, padding: 14 }}>
+            <h3 style={{ margin: "0 0 8px" }}>Order {tracking.slice(0, 8)}</h3>
+            <p style={{ margin: "0 0 8px", fontSize: 14 }}>
+              Status: <strong>{order.status}</strong>
+            </p>
+            <div style={{ display: "flex", gap: 4 }}>
+              {["PLACED", "ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY", "DELIVERED"].map((s) => (
+                <div key={s} style={{ flex: 1, height: 6, borderRadius: 3, background: ["PLACED", "ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY", "DELIVERED"].indexOf(order.status) >= ["PLACED", "ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY", "DELIVERED"].indexOf(s) && order.status !== "CANCELLED" ? "#e23744" : "#e5e2dd" }} title={s} />
+              ))}
+            </div>
+            <p style={{ fontSize: 13, color: "#666", marginTop: 8 }}>Live updates arrive automatically. ETA {order.eta_min} min.</p>
+          </div>
+        )}
+
+        <div style={{ background: "#fff", borderRadius: 12, padding: 14, fontSize: 13, color: "#555" }}>
+          <strong>Guardrails are code-enforced</strong>
+          <ul style={{ margin: "8px 0 0", paddingLeft: 18 }}>
+            <li>Diet: {profile.diet}</li>
+            <li>Allergens: {profile.allergens.length ? profile.allergens.join(", ") : "none"}</li>
+            <li>Budget: ₹{profile.budget}</li>
+            <li>Above ₹2,000: second confirmation required</li>
+          </ul>
+        </div>
+      </aside>
+
+      {showProfile && (
+        <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,.4)", display: "flex", alignItems: "center", justifyContent: "center", padding: 16 }}>
+          <form onSubmit={saveProfile} style={{ background: "#fff", borderRadius: 12, padding: 20, width: 420, display: "grid", gap: 10 }}>
+            <h3 style={{ margin: 0 }}>Your profile</h3>
+            <input placeholder="Name" value={profileForm.name ?? ""} onChange={(e) => setProfileForm({ ...profileForm, name: e.target.value })} style={inputStyle} />
+            <select value={profileForm.city ?? "Bengaluru"} onChange={(e) => setProfileForm({ ...profileForm, city: e.target.value })} style={inputStyle}>
+              {["Bengaluru", "Mumbai", "Delhi", "Hyderabad", "Chennai", "Pune"].map((c) => <option key={c}>{c}</option>)}
+            </select>
+            <input placeholder="Address" value={profileForm.address ?? ""} onChange={(e) => setProfileForm({ ...profileForm, address: e.target.value })} style={inputStyle} />
+            <select value={profileForm.diet ?? "veg"} onChange={(e) => setProfileForm({ ...profileForm, diet: e.target.value })} style={inputStyle}>
+              <option value="veg">Veg</option>
+              <option value="jain">Jain</option>
+              <option value="eggetarian">Eggetarian</option>
+              <option value="nonveg">Non-veg</option>
+            </select>
+            <input placeholder="Allergens (comma separated)" value={profileForm.allergens ?? ""} onChange={(e) => setProfileForm({ ...profileForm, allergens: e.target.value })} style={inputStyle} />
+            <input placeholder="Budget (₹)" type="number" value={profileForm.budget ?? 500} onChange={(e) => setProfileForm({ ...profileForm, budget: e.target.value })} style={inputStyle} />
+            <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+              <button type="button" onClick={() => setShowProfile(false)} style={{ padding: "8px 14px", borderRadius: 8, border: "1px solid #ddd", background: "#fff" }}>Cancel</button>
+              <button type="submit" style={{ padding: "8px 14px", borderRadius: 8, border: 0, background: "#e23744", color: "#fff", fontWeight: 600 }}>Save</button>
+            </div>
+          </form>
+        </div>
+      )}
+    </main>
+  );
+}

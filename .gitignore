@@ -1,0 +1,15 @@
+node_modules
+.next
+.env
+.env.local
+.env.*.local
+.data
+*.log
+.DS_Store
+tsconfig.tsbuildinfo
+next-env.d.ts
+.claude/
+plan.md
+Pasted text.txt
+*.zip
+evals/results/*.json
