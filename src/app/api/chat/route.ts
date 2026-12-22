@@ -2,14 +2,13 @@ import { NextRequest } from "next/server";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { streamText, dynamicTool, jsonSchema, stepCountIs, type ModelMessage } from "ai";
-import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
-import { createGroq } from "@ai-sdk/groq";
 import { authenticateRequest } from "@/lib/session";
 import { getDb } from "@/lib/db/client";
 import { normalizeAllergens } from "@/lib/guardrails";
 import { fenceUntrusted, sanitizeUntrustedText } from "@/lib/guardrails/sanitize";
 import { getLatestOrderForUser, getPendingConfirmation } from "@/lib/domain/service";
 import { compactForModel } from "@/lib/mcp/compact";
+import { candidateLabel, createModel, resolveLlmCandidates, type LlmCandidate } from "@/lib/llm";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -17,34 +16,7 @@ export const maxDuration = 60;
 
 type ChatTurn = { role: "user" | "assistant"; content: string };
 
-function getModel(modelOverride?: string) {
-  const provider = (process.env.LLM_PROVIDER ?? "groq").toLowerCase();
-  const modelId = modelOverride ?? process.env.LLM_MODEL ?? (provider === "openrouter" ? "openai/gpt-oss-20b:free" : "openai/gpt-oss-120b");
-  const apiKey =
-    provider === "openrouter"
-      ? process.env.OPENROUTER_API_KEY
-      : provider === "gemini"
-        ? process.env.GEMINI_API_KEY
-        : process.env.GROQ_API_KEY;
-  if (!apiKey) throw new Error(`Missing API key for LLM_PROVIDER=${provider}`);
-  const baseURL =
-    provider === "openrouter"
-      ? "https://openrouter.ai/api/v1"
-      : provider === "gemini"
-        ? "https://generativelanguage.googleapis.com/v1beta/openai"
-        : "https://api.groq.com/openai/v1";
-  if (provider === "groq") {
-    const groq = createGroq({ apiKey });
-    return groq(modelId);
-  }
-  const compat = createOpenAICompatible({
-    name: provider,
-    baseURL,
-    apiKey,
-    includeUsage: true,
-  });
-  return compat.chatModel(modelId);
-}
+const MUTATING_TOOLS = new Set(["add_to_cart", "preview_order", "place_order", "cancel_order"]);
 
 function systemPrompt(profile: { name: string; city: string; diet: string; allergens: string[]; budget: number; address: string }, hinglish: boolean, usual: unknown, context: { pendingConfirmationId: string | null; latestOrder: { order_id: string; status: string; restaurant: string | null; total: number; items: string } | null }) {
   const allergenText = profile.allergens.length ? profile.allergens.join(", ") : "none";
@@ -207,16 +179,17 @@ export async function POST(req: NextRequest) {
         };
         const modelMessages: ModelMessage[] = messages.map((m) => ({ role: m.role, content: m.content }));
 
-        const modelCandidates = [...new Set([process.env.LLM_MODEL, process.env.LLM_MODEL_FALLBACK, "openai/gpt-oss-20b"].filter(Boolean) as string[])];
+        const modelCandidates: LlmCandidate[] = resolveLlmCandidates();
         let streamError: string | null = null;
         let producedText = false;
-        let calledTool = false;
+        let calledMutatingTool = false;
         for (const candidate of modelCandidates) {
+          const label = candidateLabel(candidate);
           streamError = null;
           producedText = false;
-          calledTool = false;
+          calledMutatingTool = false;
           const result = streamText({
-            model: getModel(candidate),
+            model: createModel(candidate),
             system: systemPrompt(profile, hinglish, usual, { pendingConfirmationId, latestOrder }),
             messages: modelMessages,
             tools,
@@ -225,7 +198,7 @@ export async function POST(req: NextRequest) {
             onError: ({ error }) => {
               const message = error instanceof Error ? error.message : String(error ?? "Model error");
               streamError = message;
-              console.error(`[chat] stream error (model=${candidate}): ${message}`);
+              console.error(`[chat] stream error (model=${label}): ${message}`);
             },
           });
           for await (const part of result.fullStream) {
@@ -233,7 +206,7 @@ export async function POST(req: NextRequest) {
               producedText = true;
               send("text", { delta: part.text });
             } else if (part.type === "tool-call") {
-              calledTool = true;
+              if (MUTATING_TOOLS.has(part.toolName)) calledMutatingTool = true;
               send("tool_call", { tool: part.toolName, toolCallId: part.toolCallId, args: part.input });
             } else if (part.type === "tool-result") {
               send("tool_result", { tool: part.toolName, toolCallId: part.toolCallId, result: part.output, ok: true });
@@ -243,12 +216,13 @@ export async function POST(req: NextRequest) {
             } else if (part.type === "error") {
               const message = part.error instanceof Error ? part.error.message : String(part.error ?? "Stream error");
               streamError = message;
-              console.error(`[chat] stream error (model=${candidate}): ${message}`);
+              console.error(`[chat] stream error (model=${label}): ${message}`);
             }
           }
           if (!streamError) break;
-          // Fall back only if the model failed before any output or tool call (safe: no mutation yet).
-          if (producedText || calledTool) break;
+          // Fall back only on rate-limit/quota errors, and only while no user-visible text
+          // has been emitted and no mutating tool has run (so retrying cannot duplicate writes).
+          if (producedText || calledMutatingTool) break;
           const isRate = /rate.?limit|429|quota/i.test(streamError);
           if (!isRate) break;
         }

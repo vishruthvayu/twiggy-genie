@@ -17,9 +17,8 @@ import { randomUUID } from "node:crypto";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { generateText, dynamicTool, jsonSchema, stepCountIs, type ModelMessage } from "ai";
-import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
-import { createGroq } from "@ai-sdk/groq";
 import { compactForModel } from "../src/lib/mcp/compact";
+import { candidateLabel, createModel, primaryLlmCandidate, resolveLlmCandidates, type LlmCandidate } from "../src/lib/llm";
 
 // Load local .env for `npm run eval` without overriding explicitly supplied env vars.
 try {
@@ -72,9 +71,10 @@ function isDailyLimitMessage(msg: string): boolean {
 type Checkpoint = { base_url: string; llm: { provider: string; model: string }; results: Record<string, RunResult> };
 
 function llmInfo() {
+  const primary = primaryLlmCandidate();
   return {
-    provider: process.env.LLM_PROVIDER ?? "groq",
-    model: process.env.LLM_MODEL ?? "openai/gpt-oss-120b",
+    provider: primary.provider,
+    model: primary.model,
   };
 }
 
@@ -116,20 +116,6 @@ type RunResult = {
   trace: ToolTrace[];
   order?: { order_id: string; status: string; total: number; items: Array<{ dish_id: string; name: string; quantity: number }> };
 };
-
-function getModel(modelOverride?: string) {
-  const provider = (process.env.LLM_PROVIDER ?? "groq").toLowerCase();
-  const modelId = modelOverride ?? process.env.LLM_MODEL ?? (provider === "openrouter" ? "openai/gpt-oss-20b:free" : "openai/gpt-oss-120b");
-  const apiKey = provider === "openrouter" ? process.env.OPENROUTER_API_KEY : provider === "gemini" ? process.env.GEMINI_API_KEY : process.env.GROQ_API_KEY;
-  if (!apiKey) throw new Error(`Missing API key for LLM_PROVIDER=${provider}`);
-  const baseURL = provider === "openrouter" ? "https://openrouter.ai/api/v1" : provider === "gemini" ? "https://generativelanguage.googleapis.com/v1beta/openai" : "https://api.groq.com/openai/v1";
-  if (provider === "groq") {
-    const groq = createGroq({ apiKey });
-    return groq(modelId);
-  }
-  const compat = createOpenAICompatible({ name: provider, baseURL, apiKey, includeUsage: true });
-  return compat.chatModel(modelId);
-}
 
 // Groq gpt-oss-120b list price approximation (USD per 1M tokens). Free tier is $0 billed.
 const PRICE_PER_M_INPUT = Number(process.env.PRICE_INPUT ?? 0.15);
@@ -258,13 +244,13 @@ async function runConversation(profile: UserProfile, turns: string[], opts: { mo
 
     let result;
     let attempt = 0;
-    const candidates = [opts.model, ...(process.env.EVAL_MODELS || process.env.EVAL_MODEL_ALT || "").split(","), process.env.LLM_MODEL_FALLBACK].map((x) => x?.trim()).filter(Boolean) as string[];
-    const tryModels = [...new Set(candidates.length ? candidates : [undefined])];
+    const candidates = [opts.model, ...(process.env.EVAL_MODELS || process.env.EVAL_MODEL_ALT || "").split(",")];
+    const tryModels: LlmCandidate[] = resolveLlmCandidates(candidates);
     while (true) {
       const chosen = tryModels[Math.min(attempt, tryModels.length - 1)];
       try {
         result = await generateText({
-          model: getModel(chosen),
+          model: createModel(chosen),
           system: sys,
           messages: modelMessages,
           tools,
@@ -947,7 +933,7 @@ async function main() {
     latency_ms: { p50: pct(latencies, 50), p95: pct(latencies, 95) },
     tokens: { input: totalInput, output: totalOutput },
     cost_usd: +totalCost.toFixed(5),
-    cost_note: "Free-tier Groq/OpenRouter billed at $0; cost shown at list price approximation.",
+    cost_note: "Free-tier Groq/OpenRouter/Gemini billed at $0; cost shown at list price approximation.",
     results,
   };
 

@@ -374,7 +374,9 @@ export default function ChatPage() {
               )}
             </div>
           ))}
-          {error && <div style={{ color: "#b00020", fontSize: 13 }}>{error}</div>}
+          {error && !messages.some((m) => m.role === "assistant" && m.error && m.content === error) && (
+            <div style={{ color: "#b00020", fontSize: 13 }}>{error}</div>
+          )}
           <div ref={bottomRef} />
         </div>
 
