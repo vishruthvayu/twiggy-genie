@@ -2,8 +2,8 @@
 import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 
-type ToolEvent = { tool: string; args?: unknown; result?: unknown; ok?: boolean; ms?: number };
-type Msg = { role: "user" | "assistant"; content: string; tools?: ToolEvent[] };
+type ToolEvent = { id?: string; tool: string; args?: unknown; result?: unknown; ok?: boolean; ms?: number; startedAt?: number };
+type Msg = { role: "user" | "assistant"; content: string; tools?: ToolEvent[]; error?: boolean };
 type Profile = { id: string; name: string; city: string; address: string; diet: string; allergens: string[]; budget: number };
 type OrderInfo = { order_id: string; status: string; total: number; eta_min: number; restaurant?: { name: string } | null; items: { name: string; quantity: number }[] };
 
@@ -137,6 +137,34 @@ export default function ChatPage() {
       let assistantText = "";
       const toolEvents: ToolEvent[] = [];
 
+      let streamFailed = false;
+      let streamErrorText = "";
+
+      const replaceAssistant = (patch: Partial<Msg>) => {
+        setMessages((prev) => {
+          const copy = [...prev];
+          const last = copy[copy.length - 1];
+          if (last && last.role === "assistant") {
+            copy[copy.length - 1] = { ...last, content: assistantText, tools: [...toolEvents], ...patch };
+          }
+          return copy;
+        });
+      };
+
+      const clearPendingTools = () => {
+        const now = Date.now();
+        for (let i = 0; i < toolEvents.length; i++) {
+          if (toolEvents[i].ok === undefined) {
+            toolEvents[i] = {
+              ...toolEvents[i],
+              ok: false,
+              ms: toolEvents[i].startedAt ? now - toolEvents[i].startedAt! : undefined,
+              result: { code: "interrupted", message: "No result was returned for this tool call." },
+            };
+          }
+        }
+      };
+
       const handleEvent = (block: string) => {
         const lines = block.split("\n");
         let event = "message";
@@ -154,40 +182,56 @@ export default function ChatPage() {
         }
         if (event === "text") {
           assistantText += payload.delta ?? "";
-          setMessages((prev) => {
-            const copy = [...prev];
-            copy[copy.length - 1] = { ...copy[copy.length - 1], content: assistantText, tools: [...toolEvents] };
-            return copy;
-          });
+          replaceAssistant({});
         } else if (event === "tool_call") {
-          toolEvents.push({ tool: payload.tool, args: payload.args });
-          setMessages((prev) => {
-            const copy = [...prev];
-            copy[copy.length - 1] = { ...copy[copy.length - 1], content: assistantText, tools: [...toolEvents] };
-            return copy;
-          });
+          toolEvents.push({ id: payload.toolCallId, tool: payload.tool, args: payload.args, startedAt: Date.now() });
+          replaceAssistant({});
         } else if (event === "tool_result") {
-          const idx = toolEvents.findIndex((t) => t.tool === payload.tool && t.result === undefined);
-          if (idx >= 0) toolEvents[idx] = { ...toolEvents[idx], result: payload.result, ok: payload.ok };
-          setMessages((prev) => {
-            const copy = [...prev];
-            copy[copy.length - 1] = { ...copy[copy.length - 1], content: assistantText, tools: [...toolEvents] };
-            return copy;
-          });
+          const id = payload.toolCallId;
+          const idx = id
+            ? toolEvents.findIndex((t) => t.id === id)
+            : toolEvents.findIndex((t) => t.tool === payload.tool && t.ok === undefined);
+          if (idx >= 0) {
+            const startedAt = toolEvents[idx].startedAt;
+            toolEvents[idx] = {
+              ...toolEvents[idx],
+              result: payload.result,
+              ok: payload.ok !== false,
+              ms: startedAt ? Date.now() - startedAt : undefined,
+            };
+          }
+          replaceAssistant({});
           if (["add_to_cart", "view_cart", "preview_order"].includes(payload.tool)) refreshCart();
-          if (payload.tool === "place_order" && payload.ok && payload.result?.order_id) {
+          if (payload.tool === "place_order" && payload.ok !== false && payload.result?.order_id) {
             setOrder(payload.result);
             setTracking(payload.result.order_id);
           }
-          if (payload.tool === "track_order" && payload.ok && payload.result?.order_id) {
+          if (payload.tool === "track_order" && payload.ok !== false && payload.result?.order_id) {
             setOrder(payload.result);
             setTracking(payload.result.order_id);
           }
-          if (payload.tool === "cancel_order" && payload.ok) {
+          if (payload.tool === "cancel_order" && payload.ok !== false) {
             setOrder((prev) => (prev ? { ...prev, status: "CANCELLED" } : prev));
           }
         } else if (event === "error") {
-          setError(payload.message ?? "Something went wrong");
+          streamFailed = true;
+          streamErrorText = payload.message ?? "Something went wrong";
+          clearPendingTools();
+          setError(streamErrorText);
+          replaceAssistant({ error: true });
+          if (!assistantText) {
+            assistantText = streamErrorText;
+            replaceAssistant({ error: true });
+          }
+        } else if (event === "done") {
+          clearPendingTools();
+          if (payload.ok === false) streamFailed = true;
+          if (!assistantText && streamErrorText) {
+            assistantText = streamErrorText;
+            replaceAssistant({ error: true });
+          } else {
+            replaceAssistant({});
+          }
         }
       };
 
@@ -203,12 +247,38 @@ export default function ChatPage() {
         }
       }
       if (buffer.trim()) handleEvent(buffer);
+      clearPendingTools();
+      if (!assistantText && streamFailed) {
+        assistantText = streamErrorText || "Something went wrong";
+        replaceAssistant({ error: true });
+      } else if (!assistantText && !streamFailed) {
+        // Never leave an empty white assistant bubble after a finished stream.
+        setMessages((prev) => {
+          const copy = [...prev];
+          const last = copy[copy.length - 1];
+          if (last && last.role === "assistant" && !last.content && !last.tools?.length) copy.pop();
+          return copy;
+        });
+      }
       await refreshCart();
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Chat failed");
+      const message = e instanceof Error ? e.message : "Chat failed";
+      setError(message);
       setMessages((prev) => {
         const copy = [...prev];
-        if (copy.length && copy[copy.length - 1].role === "assistant" && !copy[copy.length - 1].content) copy.pop();
+        const last = copy[copy.length - 1];
+        if (last && last.role === "assistant" && !last.content) {
+          if (last.tools?.length) {
+            copy[copy.length - 1] = {
+              ...last,
+              content: message,
+              error: true,
+              tools: last.tools.map((t) => (t.ok === undefined ? { ...t, ok: false, result: { code: "interrupted", message } } : t)),
+            };
+          } else {
+            copy.pop();
+          }
+        }
         return copy;
       });
     } finally {
@@ -286,7 +356,7 @@ export default function ChatPage() {
           )}
           {messages.map((m, i) => (
             <div key={i} style={{ alignSelf: m.role === "user" ? "flex-end" : "flex-start", maxWidth: "85%" }}>
-              <div style={{ background: m.role === "user" ? "#e23744" : "#fff", color: m.role === "user" ? "#fff" : "#1b1b1b", padding: "10px 14px", borderRadius: 12, whiteSpace: "pre-wrap", boxShadow: m.role === "assistant" ? "0 1px 2px rgba(0,0,0,.06)" : "none" }}>
+              <div style={{ background: m.role === "user" ? "#e23744" : m.error ? "#fff4f4" : "#fff", color: m.role === "user" ? "#fff" : m.error ? "#8a0012" : "#1b1b1b", border: m.error ? "1px solid #f3b6be" : "none", padding: "10px 14px", borderRadius: 12, whiteSpace: "pre-wrap", boxShadow: m.role === "assistant" ? "0 1px 2px rgba(0,0,0,.06)" : "none" }}>
                 {m.content || (m.role === "assistant" && busy ? "…" : "")}
               </div>
               {m.tools && m.tools.length > 0 && (
@@ -294,7 +364,7 @@ export default function ChatPage() {
                   <summary style={{ cursor: "pointer" }}>Tool calls ({m.tools.length})</summary>
                   <div style={{ display: "grid", gap: 4, marginTop: 4 }}>
                     {m.tools.map((t, j) => (
-                      <div key={j} style={{ background: "#f0eeea", borderRadius: 8, padding: "6px 8px", fontFamily: "monospace", overflowX: "auto" }}>
+                      <div key={t.id ?? j} style={{ background: "#f0eeea", borderRadius: 8, padding: "6px 8px", fontFamily: "monospace", overflowX: "auto", whiteSpace: "pre-wrap", wordBreak: "break-all" }}>
                         <strong>{t.tool}</strong> {t.ok === false ? "✗" : t.ok === true ? "✓" : "…"} {t.ms ? `${t.ms}ms` : ""}
                         <div style={{ color: "#666" }}>{JSON.stringify(t.args)}</div>
                       </div>

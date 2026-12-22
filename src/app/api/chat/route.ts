@@ -210,9 +210,11 @@ export async function POST(req: NextRequest) {
         const modelCandidates = [...new Set([process.env.LLM_MODEL, process.env.LLM_MODEL_FALLBACK, "openai/gpt-oss-20b"].filter(Boolean) as string[])];
         let streamError: string | null = null;
         let producedText = false;
+        let calledTool = false;
         for (const candidate of modelCandidates) {
           streamError = null;
           producedText = false;
+          calledTool = false;
           const result = streamText({
             model: getModel(candidate),
             system: systemPrompt(profile, hinglish, usual, { pendingConfirmationId, latestOrder }),
@@ -221,7 +223,9 @@ export async function POST(req: NextRequest) {
             stopWhen: stepCountIs(8),
             maxRetries: 1,
             onError: ({ error }) => {
-              streamError = error instanceof Error ? error.message : "Model error";
+              const message = error instanceof Error ? error.message : String(error ?? "Model error");
+              streamError = message;
+              console.error(`[chat] stream error (model=${candidate}): ${message}`);
             },
           });
           for await (const part of result.fullStream) {
@@ -229,28 +233,40 @@ export async function POST(req: NextRequest) {
               producedText = true;
               send("text", { delta: part.text });
             } else if (part.type === "tool-call") {
-              producedText = true;
-              send("tool_call", { tool: part.toolName, args: part.input });
+              calledTool = true;
+              send("tool_call", { tool: part.toolName, toolCallId: part.toolCallId, args: part.input });
             } else if (part.type === "tool-result") {
-              send("tool_result", { tool: part.toolName, result: part.output });
+              send("tool_result", { tool: part.toolName, toolCallId: part.toolCallId, result: part.output, ok: true });
+            } else if (part.type === "tool-error") {
+              const message = part.error instanceof Error ? part.error.message : String(part.error ?? "Tool error");
+              send("tool_result", { tool: part.toolName, toolCallId: part.toolCallId, result: { code: "tool_error", message }, ok: false });
             } else if (part.type === "error") {
-              streamError = part.error instanceof Error ? part.error.message : "Stream error";
+              const message = part.error instanceof Error ? part.error.message : String(part.error ?? "Stream error");
+              streamError = message;
+              console.error(`[chat] stream error (model=${candidate}): ${message}`);
             }
           }
           if (!streamError) break;
-          // Only fall back if this model failed before producing anything (e.g. 429 at start).
-          if (producedText) break;
+          // Fall back only if the model failed before any output or tool call (safe: no mutation yet).
+          if (producedText || calledTool) break;
           const isRate = /rate.?limit|429|quota/i.test(streamError);
           if (!isRate) break;
         }
-        if (streamError && !producedText) {
-          send("error", { message: "The assistant is temporarily busy. Please try again in a moment." });
+        if (streamError) {
+          const isRate = /rate.?limit|429|quota|tokens per day|requests per day/i.test(streamError);
+          const message = isRate
+            ? "Genie is getting too many requests right now (rate limit). Please try again in a moment."
+            : "The assistant ran into an error and couldn't finish the reply. Please try again.";
+          console.error(`[chat] final stream failure: ${streamError}`);
+          send("error", { message, kind: isRate ? "rate_limit" : "upstream_error" });
           send("done", { ok: false });
           return;
         }
         send("done", { ok: true });
       } catch (e) {
-        send("error", { message: e instanceof Error ? e.message : "Something went wrong" });
+        const message = e instanceof Error ? e.message : String(e ?? "Something went wrong");
+        console.error(`[chat] request failed: ${message}`);
+        send("error", { message });
         send("done", { ok: false });
       } finally {
         try {
