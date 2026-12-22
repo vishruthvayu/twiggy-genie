@@ -149,7 +149,7 @@ export function annotateDish(
 export async function searchRestaurants(db: Db, user: UserRow, input: SearchInput) {
   const city = input.city ? normalizeCity(input.city) : normalizeCity(user.city);
   const cuisine = normalizeCuisine(input.cuisine);
-  const limit = Math.min(Math.max(Number(input.limit) || 10, 1), 30);
+  const limit = Math.min(Math.max(Number(input.limit) || 5, 1), 30);
   const rawQuery = (input.query ?? "").toLowerCase();
   // Natural-language hints in free-text query: "spicy" => min_spice 3, "mild/light" => max_spice 2.
   const effectiveMinSpice =
@@ -158,9 +158,20 @@ export async function searchRestaurants(db: Db, user: UserRow, input: SearchInpu
       : /\b(spicy|spice|hot|fiery)\b/.test(rawQuery)
         ? 3
         : undefined;
+  // Ignore filler words (meal words, diet/allergen words, negation words) so natural-language
+  // queries like "light jain lunch" still return eligible dishes instead of zero results.
   const queryTokens = rawQuery
     .split(/[^a-z0-9]+/)
-    .filter((t) => t.length >= 2 && !["the", "and", "for", "with", "from", "order", "something", "want", "get", "me", "a", "an", "under", "please", "food", "restaurant", "place", "spicy", "spice", "hot", "mild", "light", "nice", "good", "best", "cheap", "fast", "quick", "minutes", "min", "rupees", "budget"].includes(t));
+    .filter((t) => t.length >= 2 && ![
+      "the", "and", "for", "with", "from", "without", "free", "non", "of", "to", "in", "on", "at", "my", "me", "i", "am",
+      "order", "get", "give", "find", "show", "something", "anything", "want", "need", "please", "some", "a", "an",
+      "under", "below", "less", "than", "within", "budget", "rupees", "rs", "inr", "max", "around", "about",
+      "food", "dish", "dishes", "meal", "lunch", "dinner", "breakfast", "snack", "snacks", "eat", "eating",
+      "restaurant", "place", "places", "restaurants", "near", "nearby", "deliver", "delivery", "arrive", "arrives", "minutes", "min", "mins",
+      "spicy", "spice", "hot", "fiery", "mild", "light", "nice", "good", "best", "cheap", "cheaper", "fast", "quick", "recommend", "recommended", "whatever",
+      "vegetarian", "veg", "vegan", "nonveg", "non-veg", "jain", "eggetarian", "eggless",
+      "allergen", "allergens", "allergy", "allergic", "dairy", "milk", "gluten", "soy", "soya", "peanut", "peanuts", "groundnut", "tree", "nut", "nuts", "shellfish", "egg", "eggs",
+    ].includes(t));
 
   const restRows = await db
     .select()
@@ -322,6 +333,7 @@ export async function getCartView(db: Db, user: UserRow, budgetOverride?: number
         unit_price: d.price,
         line_total: d.price * i.quantity,
         veg_type: d.vegType,
+        jain_friendly: d.jainFriendly,
         allergens: d.allergens,
         prep_minutes: d.prepMinutes,
       };

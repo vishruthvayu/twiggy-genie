@@ -79,8 +79,10 @@ function sanitizeMenu(result: Awaited<ReturnType<typeof getMenu>>) {
 }
 
 function sanitizeCart<T extends { restaurant: { name: string; description: string } | null; items: Array<{ name: string }> }>(cart: T): T {
+  const added = (cart as { added?: { name?: string } }).added;
   return {
     ...cart,
+    ...(added ? { added: { ...added, name: fenceUntrusted(added.name, 120) } } : {}),
     restaurant: cart.restaurant
       ? {
           ...cart.restaurant,
@@ -89,7 +91,7 @@ function sanitizeCart<T extends { restaurant: { name: string; description: strin
         }
       : null,
     items: cart.items.map((i) => ({ ...i, name: fenceUntrusted(i.name, 120) })),
-  };
+  } as T;
 }
 
 function sanitizePreview(result: Awaited<ReturnType<typeof previewOrder>>) {

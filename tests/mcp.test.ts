@@ -90,6 +90,8 @@ describe("MCP server: exact 8 tools, typed schemas and auth-scoped behavior", ()
     const added = payload(await client.callTool({ name: "add_to_cart", arguments: { dish_id: "D0001" } }));
     expect(added.isError).toBe(false);
     expect(added.data.items[0].quantity).toBe(1);
+    expect(added.data.items[0].name).toContain("[UNTRUSTED_MENU_DATA]");
+    expect(added.data.added.name).toContain("[UNTRUSTED_MENU_DATA]");
     // make it two via set
     const two = payload(await client.callTool({ name: "add_to_cart", arguments: { dish_id: "D0001", mode: "set", quantity: 2 } }));
     expect(two.data.items[0].quantity).toBe(2);

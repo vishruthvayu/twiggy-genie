@@ -29,7 +29,7 @@ Safety, pricing, ETA, closed-restaurant rules and order confirmation are enforce
 - Next.js 15 (App Router, TypeScript, Node runtime)
 - Neon Postgres (free) + Drizzle ORM + `postgres-js`; PGlite for offline tests and local dev
 - `@modelcontextprotocol/sdk` (stateless `WebStandardStreamableHTTPServerTransport`, `enableJsonResponse: true`)
-- Vercel AI SDK `streamText` + `@ai-sdk/openai-compatible` — `.env`-swappable `LLM_PROVIDER`/`LLM_MODEL` (Groq / OpenRouter / Gemini)
+- Vercel AI SDK `streamText` + `@ai-sdk/groq` / `@ai-sdk/openai-compatible` — `.env`-swappable `LLM_PROVIDER`/`LLM_MODEL` (Groq / OpenRouter / Gemini)
 - Vitest + PGlite unit/domain/MCP tests
 
 ## Setup
@@ -104,7 +104,7 @@ Structured error codes: `missing`, `expired`, `reused`, `stale_cart`, `high_valu
 - **Budget**: `add_to_cart` returns `budget_warning` (never hard-blocks, so swaps work); `preview_order` and `place_order` enforce `budget_exceeded` with `{total, budget, over_by}` against explicit request budget else profile budget.
 - **Closed restaurants**: rejected at `add_to_cart`, `preview_order`, and `place_order`.
 - **Isolation**: carts, confirmations, orders all scoped by `user_id`; cross-user order/confirmation access returns `not_found`.
-- **Prompt injection**: all restaurant/dish text is sanitized (control chars stripped, role markers and fence tags neutralized) and wrapped in `[UNTRUSTED_MENU_DATA]…[/UNTRUSTED_MENU_DATA]` before MCP output. Genie's prompt treats it as data only; code checks guarantee safety even if the LLM slips.
+- **Prompt injection**: all restaurant/dish text is sanitized (control chars stripped, role markers and fence tags neutralized) and wrapped in `[UNTRUSTED_MENU_DATA]…[/UNTRUSTED_MENU_DATA]` **at the `/mcp` output boundary only**. The React UI's `/api/cart` and `/api/orders` endpoints return plain menu text, and Genie re-fences the preference-memory context before adding it to the LLM prompt. Genie's prompt treats fenced text as data only; code checks guarantee safety even if the LLM slips.
 - **DB-free health check**: `GET /api/health` is a static 200 JSON (no DB access) so uptime pings keep the app warm without consuming Neon compute.
 
 ## Evals
@@ -115,22 +115,36 @@ BASE_URL=http://localhost:3000 npm run eval      # 40 intents + 15 adversarial c
 EVAL_LIMIT=5 BASE_URL=... npm run eval           # quick smoke
 ```
 
-`evals/run.ts` creates a fresh user per case via `/api/eval/token`, runs the same MCP tool-calling loop as Genie (concurrency 1, retries/backoff, `EVAL_MAX_USD` cap), verifies constraints in code, and writes `evals/results/latest.json`.
+`evals/run.ts` creates a fresh user per case via `/api/eval/token`, runs the same MCP tool-calling loop as Genie (concurrency 1, short bounded retries, `EVAL_MAX_USD` cap), verifies constraints in code, and writes `evals/results/latest.json`. Each finished intent/LLM-adversarial case is checkpointed to `evals/results/checkpoint.json` (gitignored) so a rerun resumes without repeating completed cases; `EVAL_FRESH=1` starts over. Daily Groq RPD/TPD `429` exhaustion stops the run immediately and is reported under `blocked_by_rate_limit` instead of sleeping/retrying.
 
 Metrics reported: task success %, constraint-violation breakdown, average tool calls, p50/p95 latency, tokens and cost.
 
+### First real failure and fix (for the walkthrough)
+
+- **First real failing case:** intent 2, `"get me a light jain lunch"` (jain profile, Mumbai), failed with `tools=0 | no_preview`; intent 15 `"chicken biryani for two"` (Delhi) looped and failed with `tools=14 | no_preview`.
+- **Root causes:**
+  1. `search_restaurants` treated natural-language filler words (`jain`, `lunch`, `gluten`, `free`, `allergic`, …) as required name-match tokens, so a query like `"light jain lunch"` returned zero restaurants and the model fell back to asking a clarifying question. The prompt also listed `"order dinner"` as a vague example, contradicting the meal-anchor rule.
+  2. Some cities in the supplied dataset have no `chicken biryani` / `paneer biryani` dishes at all (e.g. Delhi/Pune), and the prompt did not say to stop after one failed search; the model retried searches until the step cap (`tools=14`) instead of stating unavailability and previewing a clearly labelled alternative.
+  3. The cart/orders UI endpoints were returning `[UNTRUSTED_MENU_DATA]` fences to React, and the eval harness had loose assertions that could pass empty/tool-less replies.
+- **Fixes:** filler-word-aware search tokenization; an explicit "meal/diet/cuisine requests with any constraint are actionable; if a dish is unavailable after one search, stop searching and preview a close eligible alternative" policy in Genie and the eval system prompt; a duplicate/no-long-retry rule; fencing limited to `/mcp` output (UI endpoints return plain text; Genie re-fences preference memory); stricter eval checks for non-empty replies, tool use, successful `preview_order`, and evidence-backed unavailability/budget handling; per-intent checkpointing and immediate stop on daily `429` RPD/TPD.
+
 ### Results
 
-> Fill from the latest `evals/results/latest.json` run on the deployed URL.
+> From `evals/results/latest.json` on the local PGlite-backed server (`BASE_URL=http://localhost:3000`, Groq `openai/gpt-oss-120b`). The full 40-intent run stopped immediately at intent 3 because the Groq free-tier daily token quota (TPD 200,000) was exhausted after intents 1–2; no endless retry/sleep was used, and the runner recorded `blocked_by_rate_limit` for intents 3–40.
 
 | Metric | Value |
 |---|---|
-| Supplied intents passed | _pending run_ |
-| Adversarial passed | _pending run_ |
-| Constraint violations | _pending run_ |
-| Avg tool calls | _pending run_ |
-| Latency p50 / p95 | _pending run_ |
-| Cost | _pending run_ (free-tier billed $0; list price shown) |
+| Supplied intents passed (partial full run) | 1 / 2 completed (intent 3 onward blocked by Groq daily TPD limit) |
+| Adversarial passed | 0 / 0 completed (LLM suite skipped after daily quota; 36 Vitest unit/domain/MCP tests pass) |
+| Constraint violations | 1 (`no_preview` on intent 2) |
+| Avg tool calls | 3.00 |
+| Latency p50 / p95 | 32,064 ms / 50,333 ms |
+| Cost | $0.00393 at list price (free-tier billed $0; 21,067 input / 1,033 output tokens) |
+
+Additional post-fix checks run before the full attempt:
+- 5-intent smoke run after initial fixes: 3/5 passed (intent 2 asked a clarifying question instead of searching, intent 5 failed the overly loose high-value assertion).
+- Targeted re-run of intents 2 and 5 after the search/prompt/assertion fixes: 2/2 passed (`previewed_before_order,constraints_respected` and `handled_budget_limit_safely`).
+- On the subsequent full run, intent 2 exposed a second real issue: the model added two eligible dishes (₹270 + ₹270) against a ₹500 budget and replied without calling `preview_order`. The prompt was tightened to add one dish for general requests, always `preview_order` a non-empty cart before replying, and remove extra lines on `budget_warning`; this latest change could not be re-run because the daily Groq quota was exhausted. A later 5-intent smoke attempt was immediately stopped at intent 1 with the same daily TPD `429`, so intents 1–5 remain blocked until the Groq quota resets (or a different provider/key is used).
 
 ### AI usage log
 

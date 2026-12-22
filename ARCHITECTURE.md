@@ -71,8 +71,9 @@ No `setTimeout` or in-memory timers. Status is a pure function of `placed_at` an
 
 ### Safety engine
 - `src/lib/guardrails/index.ts`: allergen canonicalization (English + Indian aliases), word-boundary scanning with prefix/suffix negation and clause-break resets, diet hierarchy `jain > veg > eggetarian > nonveg`.
-- `src/lib/guardrails/sanitize.ts`: strips control chars, neutralizes role/system markers, closing fence tags, and instruction-like phrases; wraps untrusted text in `[UNTRUSTED_MENU_DATA]…[/UNTRUSTED_MENU_DATA]`.
+- `src/lib/guardrails/sanitize.ts`: strips control chars, neutralizes role/system markers, closing fence tags, and instruction-like phrases; wraps untrusted text in `[UNTRUSTED_MENU_DATA]…[/UNTRUSTED_MENU_DATA]` **only at the `/mcp` output boundary**. REST/UI routes (`/api/cart`, `/api/orders`) return plain menu text; `/api/chat` re-fences preference-memory text before placing it in the LLM prompt.
 - `src/lib/domain/service.ts`: the only place that mutates carts/orders; enforces all rules on every path.
+- `/api/chat` uses `getDb()` only for read-only conversation context (`getPendingConfirmation`, `getLatestOrderForUser`); every catalogue, cart, preview, order, track and cancel action still goes through the live `/mcp` client.
 
 ### Stateless MCP
 `POST /mcp` builds a fresh `McpServer` + `WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true })` per request. Bearer auth is checked before the transport runs. `OPTIONS` returns 204 with CORS headers; `GET`/`DELETE` return 405 JSON-RPC errors. No server-side session state is needed, so serverless cold starts cannot drop sessions.

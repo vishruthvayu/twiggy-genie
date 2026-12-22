@@ -130,6 +130,7 @@ export const cartItemSchema = z.object({
   unit_price: z.number(),
   line_total: z.number(),
   veg_type: z.string(),
+  jain_friendly: z.boolean(),
   allergens: z.array(z.string()),
   prep_minutes: z.number(),
 });

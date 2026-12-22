@@ -77,6 +77,21 @@ describe("search + menu", () => {
     }
   });
 
+  it("treats natural-language filler words as optional query hints", async () => {
+    const u = await mkUser({ city: "Mumbai", diet: "jain" });
+    const res = await searchRestaurants(db, u, { query: "light jain lunch" });
+    expect(res.restaurants.length).toBeGreaterThan(0);
+    for (const r of res.restaurants) {
+      expect(r.city).toBe("Mumbai");
+      expect(r.is_open).toBe(true);
+      for (const d of r.dishes) {
+        expect(d.veg_type).toBe("veg");
+        expect(d.jain_friendly).toBe(true);
+        expect(d.spice_level).toBeLessThanOrEqual(2);
+      }
+    }
+  });
+
   it("marks ineligible dishes and never returns them as eligible", async () => {
     const u = await mkUser({ city: "Bengaluru", diet: "jain", allergens: ["dairy"] });
     const menu = await getMenu(db, u, "R001");
