@@ -1,6 +1,7 @@
 import type { LanguageModel } from "ai";
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import { createGroq } from "@ai-sdk/groq";
+import { createGoogleGenerativeAI } from "@ai-sdk/google";
 
 export type LlmProvider = "groq" | "openrouter" | "gemini";
 
@@ -9,8 +10,7 @@ export type LlmCandidate = { provider: LlmProvider; model: string };
 export const LLM_PROVIDERS: readonly LlmProvider[] = ["groq", "openrouter", "gemini"];
 
 /** OpenAI-compatible base URLs for each supported provider. */
-export const LLM_BASE_URLS: Record<LlmProvider, string> = {
-  gemini: "https://generativelanguage.googleapis.com/v1beta/openai",
+export const LLM_BASE_URLS: Record<Exclude<LlmProvider, "gemini">, string> = {
   groq: "https://api.groq.com/openai/v1",
   openrouter: "https://openrouter.ai/api/v1",
 };
@@ -19,7 +19,7 @@ export const LLM_BASE_URLS: Record<LlmProvider, string> = {
 export const LLM_DEFAULT_MODELS: Record<LlmProvider, string> = {
   groq: "openai/gpt-oss-120b",
   openrouter: "openai/gpt-oss-20b:free",
-  gemini: "gemini-2.5-flash",
+  gemini: "gemini-3.5-flash-lite",
 };
 
 const LLM_KEY_ENV: Record<LlmProvider, string> = {
@@ -110,6 +110,10 @@ export function createModel(candidate: LlmCandidate): LanguageModel {
   if (candidate.provider === "groq") {
     const groq = createGroq({ apiKey });
     return groq(candidate.model);
+  }
+  if (candidate.provider === "gemini") {
+    const google = createGoogleGenerativeAI({ apiKey });
+    return google(candidate.model);
   }
   const compat = createOpenAICompatible({
     name: candidate.provider,
