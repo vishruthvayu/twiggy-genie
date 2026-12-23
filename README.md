@@ -19,7 +19,7 @@ Safety, pricing, ETA, closed-restaurant rules and order confirmation are enforce
 | M3 MCP server (`/mcp`, Bearer auth, typed schemas, confirmation flow, Inspector-compatible) | ✅ |
 | M4 Genie agent (same MCP tools, multi-turn edits, ≤1 clarifying question, preview + "yes") | ✅ |
 | M5 Guardrails in code (diet hierarchy, alias/negation-safe allergens, budget, >₹2,000 confirmation, injection fencing) | ✅ |
-| M6 Evals (40 supplied intents + 15 adversarial cases, metrics in `evals/results/latest.json`) | ✅ script ready |
+| M6 Evals (40 supplied intents + 15 adversarial cases, metrics in `evals/results/latest.json`) | ⚠️ partial (23/40) |
 | G1 Streaming replies + readable tool trace | ✅ |
 | G2 Preference memory ("your usual from …?") | ✅ |
 | G3 Live order tracking via SSE (DB-derived) | ✅ |
