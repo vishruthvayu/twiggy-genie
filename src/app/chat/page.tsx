@@ -1,6 +1,7 @@
 "use client";
 import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
+import { Markdown } from "@/components/Markdown";
 
 type ToolEvent = { id?: string; tool: string; args?: unknown; result?: unknown; ok?: boolean; ms?: number; startedAt?: number };
 type Msg = { role: "user" | "assistant"; content: string; tools?: ToolEvent[]; error?: boolean };
@@ -85,27 +86,47 @@ export default function ChatPage() {
     if (!order?.order_id) return;
     let es: EventSource | null = null;
     let stopped = false;
-    // G3: subscribe to live order status via SSE (DB-derived).
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let lastStatus = order.status;
+    const closeAll = () => {
+      es?.close();
+      es = null;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    };
+    // G3: subscribe to live order status via SSE (DB-derived). The server closes
+    // each stream before Vercel's 60s limit; EventSource reconnects automatically
+    // using the server's `retry: 2000`, and we also retry on error until terminal.
     const start = () => {
+      if (stopped) return;
       es = new EventSource(`/api/orders/${order.order_id}/stream`);
       es.addEventListener("status", (ev) => {
         try {
           const data = JSON.parse((ev as MessageEvent).data);
+          lastStatus = data.status;
           setOrder((prev) => (prev ? { ...prev, status: data.status } : prev));
           if (data.status === "DELIVERED" || data.status === "CANCELLED") {
-            es?.close();
+            closeAll();
           }
         } catch {}
       });
       es.onerror = () => {
-        es?.close();
+        // Don't kill the tracker on transient disconnects; EventSource retries
+        // itself, but if the browser gave up (CLOSED) restart it after a delay.
+        if (lastStatus === "DELIVERED" || lastStatus === "CANCELLED") {
+          closeAll();
+          return;
+        }
+        if (es && es.readyState === EventSource.CLOSED) {
+          closeAll();
+          reconnectTimer = setTimeout(start, 2000);
+        }
       };
     };
-    start();
+    if (order.status !== "DELIVERED" && order.status !== "CANCELLED") start();
     return () => {
       stopped = true;
-      es?.close();
-      void stopped;
+      closeAll();
     };
   }, [order?.order_id]);
 
@@ -356,8 +377,8 @@ export default function ChatPage() {
           )}
           {messages.map((m, i) => (
             <div key={i} style={{ alignSelf: m.role === "user" ? "flex-end" : "flex-start", maxWidth: "85%" }}>
-              <div style={{ background: m.role === "user" ? "#e23744" : m.error ? "#fff4f4" : "#fff", color: m.role === "user" ? "#fff" : m.error ? "#8a0012" : "#1b1b1b", border: m.error ? "1px solid #f3b6be" : "none", padding: "10px 14px", borderRadius: 12, whiteSpace: "pre-wrap", boxShadow: m.role === "assistant" ? "0 1px 2px rgba(0,0,0,.06)" : "none" }}>
-                {m.content || (m.role === "assistant" && busy ? "…" : "")}
+              <div style={{ background: m.role === "user" ? "#e23744" : m.error ? "#fff4f4" : "#fff", color: m.role === "user" ? "#fff" : m.error ? "#8a0012" : "#1b1b1b", border: m.error ? "1px solid #f3b6be" : "none", padding: "10px 14px", borderRadius: 12, whiteSpace: m.role === "assistant" ? "normal" : "pre-wrap", boxShadow: m.role === "assistant" ? "0 1px 2px rgba(0,0,0,.06)" : "none" }}>
+                {m.role === "assistant" && m.content ? <Markdown text={m.content} /> : (m.content || (m.role === "assistant" && busy ? "…" : ""))}
               </div>
               {m.tools && m.tools.length > 0 && (
                 <details style={{ marginTop: 6, fontSize: 12, color: "#555" }}>

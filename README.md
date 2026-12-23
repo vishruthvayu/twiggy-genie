@@ -1,5 +1,7 @@
 # Twiggy Genie
 
+**Live URL:** https://twiggy-genie-inky-five.vercel.app
+
 Twiggy Genie is a food-ordering stack for India (6 cities, 120 restaurants, 3,000 dishes) with three connected pieces:
 
 1. **Commerce backend** — Next.js App Router API routes + shared domain/safety service layer over Postgres (Drizzle ORM).
@@ -40,6 +42,8 @@ cp .env.example .env   # fill DATABASE_URL and an LLM key for Genie/evals
 npm run seed           # creates tables + seeds 120 restaurants, 3,000 dishes, demo user
 npm run dev            # http://localhost:3000
 ```
+
+`npm run dev` runs at http://localhost:3000; the deployed app is live at https://twiggy-genie-inky-five.vercel.app.
 
 `npm run seed` is idempotent (truncates and reseeds). For local-only work you can set `DATABASE_URL=pglite://./.data/pglite` (create `.data/` first) instead of Neon.
 
@@ -105,7 +109,7 @@ Structured error codes: `missing`, `expired`, `reused`, `stale_cart`, `high_valu
 - **Closed restaurants**: rejected at `add_to_cart`, `preview_order`, and `place_order`.
 - **Isolation**: carts, confirmations, orders all scoped by `user_id`; cross-user order/confirmation access returns `not_found`.
 - **Prompt injection**: all restaurant/dish text is sanitized (control chars stripped, role markers and fence tags neutralized) and wrapped in `[UNTRUSTED_MENU_DATA]…[/UNTRUSTED_MENU_DATA]` **at the `/mcp` output boundary only**. The React UI's `/api/cart` and `/api/orders` endpoints return plain menu text, and Genie re-fences the preference-memory context before adding it to the LLM prompt. Genie's prompt treats fenced text as data only; code checks guarantee safety even if the LLM slips.
-- **DB-free health check**: `GET /api/health` is a static 200 JSON (no DB access) so uptime pings keep the app warm without consuming Neon compute.
+- **Dynamic health check**: `GET /api/health` is a dynamic route that runs a lightweight `SELECT 1` against the DB and returns `200` (`{status:"ok",...}`) or `500` if the DB is unreachable, so uptime pings reflect real app + database health without a stale build-time timestamp.
 
 ## Evals
 
